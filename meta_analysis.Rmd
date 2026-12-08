@@ -47,8 +47,6 @@ library(magrittr)
   ggplot2::theme_set()
 ```
 
-```
-
 
 # Data definitions
 
@@ -56,16 +54,12 @@ library(magrittr)
 
 ```{r, echo = FALSE}
 df_bp <- tibble::tibble(study = c("Shin et al. (2021)",
-                                  "Reis et al. (2020)",
                                   "Lane et al. (2009)"),
                         HR = c(1.01,
-                               1.42^0.1,
                                1.001),
                         conf_low = c(1.01,
-                                     1.24^0.1,
                                      0.996),
                         conf_high = c(1.02,
-                                      1.62^0.1,
                                       1.006)) %>%
   dplyr::mutate(dplyr::across(c(HR, conf_low, conf_high), ~.^10)) %>% 
   dplyr::mutate(SE = (conf_high - conf_low) / (2 * 1.96),
@@ -100,20 +94,16 @@ df_age <- tibble::tibble(study = c("Afonso et al. (2011)",
 df_age %>% knitr::kable()
 ```
 
-## Male
+## Sex (male)
 
 ```{r, echo = FALSE}
 df_sex <- tibble::tibble(study = c("Shin et al. (2021)",
-                                   "Reis et al. (2020)",
                                    "Lane el al. (2009)"),
                          HR = c(1.54,
-                                1/0.97,
                                 0.95),
                          conf_low = c(1.22,
-                                      1/1.72,
                                       0.65),
                          conf_high = c(1.94,
-                                       1/0.55,
                                        1.41)) %>%
   dplyr::mutate(SE = (conf_high - conf_low) / (2 * 1.96),
                 logHR = log(HR))
@@ -156,12 +146,10 @@ make_plot <- function(df, xlab = "HR (95% CI)") {
     dplyr::select(HR = estimate, conf_low = conf.low, conf_high = conf.high) %>%
     dplyr::mutate(dplyr::across(c(HR, conf_low, conf_high), exp)) %>%
     dplyr::mutate(study = "Overall")
-
   df_plot <- dplyr::bind_rows(df, df_meta) %>% 
     dplyr::mutate_if(is.numeric, round, 2) %>%
     dplyr::mutate(label = glue::glue("{format(HR, 2)} ({format(conf_low, 2)}-{format(conf_high, 2)})")) %>%
     dplyr::mutate(study = stringr::str_replace_all(study, ".et.al..", " et al. ")) 
-
   forestplot::forestplot(labeltext = cbind(df_plot$study %>% as.character(), df_plot$label),
                          mean = df_plot$HR,
                          lower = df_plot$conf_low,
@@ -214,7 +202,109 @@ df_incidence <- readr::read_tsv("incidence.tsv") %>%
     dplyr::arrange(Study)
 ```
 
-## Study rates
+
+## Define event rates
+
+```{r}
+mymetarate <- function(df, outcome) {
+  m <- df %>%
+    dplyr::rename(N      = !!glue::glue("{outcome}_N"),
+                  events = !!glue::glue("{outcome}_deaths")) %>%
+    dplyr::select(Study, followup, N, events) %>%
+    dplyr::mutate(person_time = followup * N) %>%
+    tidyr::drop_na() %>%
+    meta::metarate(event = events, time = person_time,
+                   studlab = Study, data = ., sm = "IRLN")
+  tibble::tibble(
+    method   = c("Fixed effect", "Random effects"),
+    log_rate = c(m$TE.common,    m$TE.random),
+    se_log   = c(m$seTE.common,  m$seTE.random),
+    rate     = exp(log_rate),
+    lower_ci = exp(c(m$lower.common, m$lower.random)),
+    upper_ci = exp(c(m$upper.common, m$upper.random)),
+    I2       = m$I2
+  )
+}
+```
+
+## Event rates for hypertensive crisis 
+
+```{r}
+df_metarate <- c("HTNC", "HTNU", "HTNE") %>%
+  setNames(., .) %>%
+  purrr::map_df(~mymetarate(df_incidence, .x), .id = "type") %>%
+  dplyr::filter(method == "Random effects") %>%
+  dplyr::select(-method) %>%
+  dplyr::mutate(study = "Overall")
+```
+
+```{r}
+df_metarate %>% knitr::kable()
+```
+
+Short-term mortality
+
+```{r}
+df_metarate_short <- c("HTNC", "HTNU", "HTNE") %>%
+  setNames(., .) %>%
+  purrr::map_df(~mymetarate(df_incidence %>% dplyr::filter(followup <= 1), .x), .id = "type") %>%
+  dplyr::filter(method == "Random effects") %>%
+  dplyr::select(-method) %>%
+  dplyr::mutate(study = "Overall")
+```
+
+```{r}
+df_metarate_short %>% knitr::kable()
+```
+
+Long-term mortality
+
+```{r}
+df_metarate_long <- c("HTNC", "HTNU", "HTNE") %>%
+  setNames(., .) %>%
+  purrr::map_df(~mymetarate(df_incidence %>% dplyr::filter(followup > 1), .x), .id = "type") %>%
+  dplyr::filter(method == "Random effects") %>%
+  dplyr::select(-method) %>%
+  dplyr::mutate(study = "Overall")
+```
+
+```{r}
+df_metarate_long %>% knitr::kable()
+```
+
+Total person time of follow-up
+
+```{r}
+df_incidence %>%
+  dplyr::mutate(type = ifelse(followup <= 1, "short", "long")) %>%
+  dplyr::mutate(person_time = followup*HTNC_N) %>% 
+  dplyr::summarize(HTNC = sum(person_time), .by = type) %>%
+  knitr::kable()
+```
+
+
+## Compare incidence differences
+
+```{r}
+ztest <- function(a, b) {
+  z <- (a[["log_rate"]] - b[["log_rate"]]) / sqrt(a[["se_log"]]^2 + b[["se_log"]]^2)
+  2 * pnorm(-abs(z))
+}
+```
+
+```{r}
+ztest(df_metarate %>% dplyr::filter(type == "HTNC"), df_metarate %>% dplyr::filter(type == "HTNU"))
+ztest(df_metarate %>% dplyr::filter(type == "HTNC"), df_metarate %>% dplyr::filter(type == "HTNE"))
+ztest(df_metarate %>% dplyr::filter(type == "HTNU"), df_metarate %>% dplyr::filter(type == "HTNE"))
+```
+
+
+```{r}
+ztest(df_metarate_short %>% dplyr::filter(type == "HTNC"), df_metarate_long %>% dplyr::filter(type == "HTNC")) 
+```
+
+
+## Plot
 
 ```{r}
 myrate <- function(df, outcome) {
@@ -241,94 +331,6 @@ df_rate <- c("HTNC", "HTNU", "HTNE") %>%
   dplyr::mutate(lower_ci = rate, upper_ci = rate)
 ```
 
-## Meta-analysis for incidence rates
-
-
-```{r}
-mymetarate <- function(df, outcome) {
-  meta_result <- df %>%
-    dplyr::rename(N = !!glue::glue("{outcome}_N"),
-                  events = !!glue::glue("{outcome}_deaths")) %>% 
-    dplyr::select(Study, followup, N, events) %>%
-    dplyr::mutate(person_time = followup*N) %>%
-    tidyr::drop_na() %>% 
-    meta::metarate(event = events, time = person_time, studlab = Study, data = .)
-  
-  tibble::tibble(method = c("Fixed effect", "Random effects"),
-                 rate = c(meta_result$TE.common, meta_result$TE.random),
-                 se = c(meta_result$seTE.fixed, meta_result$seTE.random),
-                 lower_ci = c(meta_result$lower.common, meta_result$lower.random),
-                 upper_ci = c(meta_result$upper.common, meta_result$upper.random),
-                 I2 = rep(meta_result$I2, 2)) %>%
-    dplyr::mutate(dplyr::across(c(rate, lower_ci, upper_ci), exp))
-}
-
-```
-
-```{r}
-df_metarate_short <- c("HTNC", "HTNU", "HTNE") %>%
-  setNames(., .) %>%
-  purrr::map_df(~mymetarate(df_incidence %>% dplyr::filter(followup <= 1), .x), .id = "type") %>%
-  dplyr::filter(method == "Random effects") %>%
-  dplyr::select(-method) %>%
-  dplyr::mutate(study = "Overall")
-```
-
-```{r}
-df_metarate_short %>% knitr::kable()
-```
-
-```{r}
-df_metarate_long <- c("HTNC", "HTNU", "HTNE") %>%
-  setNames(., .) %>%
-  purrr::map_df(~mymetarate(df_incidence %>% dplyr::filter(followup > 1), .x), .id = "type") %>%
-  dplyr::filter(method == "Random effects") %>%
-  dplyr::select(-method) %>%
-  dplyr::mutate(study = "Overall")
-```
-
-```{r}
-df_metarate_long %>% knitr::kable()
-```
-
-
-## Compare incidence differences
-
-```{r}
-ztest <- function(event_a, event_b) {
-  rate_diff <- abs(event_a[["rate"]] - event_b[["rate"]])
-  se_diff <- sqrt(event_a[["se"]]^2 + event_b[["se"]]^2)
-  z_stat <- rate_diff / se_diff
-  2 * (1 - pnorm(z_stat))
-}
-```
-
-```{r}
-c_htnc_short <- df_metarate_short %>% dplyr::filter(type == "HTNC") %>% dplyr::select(rate, se)
-c_htnc_long <- df_metarate_long %>% dplyr::filter(type == "HTNC") %>% dplyr::select(rate, se)
-c_htnu_long <- df_metarate_long %>% dplyr::filter(type == "HTNU") %>% dplyr::select(rate, se)
-c_htne_long <- df_metarate_long %>% dplyr::filter(type == "HTNE") %>% dplyr::select(rate, se)
-```
-
-```{r}
-ztest(c_htnc_short, c_htne)
-```
-
-
-```{r}
-ztest(c_htnc, c_htne)
-```
-
-```{r}
-ztest(c_htnc, c_htne)
-```
-
-```{r}
-ztest(c_htnu, c_htne)
-```
-
-
-## Plot
 
 ```{r}
 incplot <- function(df_plot, lab = "Annual mortality rate (95% CI)", clip = c(0, 0.4)) {
